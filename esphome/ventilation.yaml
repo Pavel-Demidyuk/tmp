@@ -1,0 +1,708 @@
+# =============================================================================
+# Приточно-вытяжная вентиляционная установка на ESPHome
+# =============================================================================
+# Контроллер:        ESP-WROOM-32UE + LAN8720 (распиновка WT32-ETH01)
+# Силовая часть:     4 реле на плате контроллера
+# Аналоговые выходы: Wirenboard WB-mAO4 (Modbus RTU, 4 канала 0-10 В)
+# RS-485:            MAX3485 (одна шина)
+# Датчики температуры: 3x NTC (приток, за рекуператором, обратная вода)
+# Дискретные входы:  оптоизолированные (РПД фильтров, РПД охладителя, FA)
+# Интеграция:        Home Assistant native API
+# =============================================================================
+
+substitutions:
+  # ---------- Идентификация устройства ----------
+  device_name: "ventilation"
+  device_friendly: "Вентустановка"
+
+  # ---------- ETHERNET (LAN8720, WT32-ETH01) ----------
+  # TODO: уточнить точные GPIO по своей плате. Значения ниже — стандартная
+  # распиновка WT32-ETH01. Важно: RMII ESP32 жёстко резервирует GPIO
+  # 19, 21, 22, 25, 26, 27 — эти пины НЕЛЬЗЯ занимать под что-то другое.
+  eth_mdc_pin: "GPIO23"
+  eth_mdio_pin: "GPIO18"
+  eth_clk_pin: "0"          # внешний CLK со стороны PHY — уточнить!
+  eth_power_pin: "GPIO16"   # RST/PWDN PHY — уточнить!
+  eth_phy_addr: "1"
+
+  # ---------- RS-485 (MAX3485) ----------
+  # TODO: заполнить реальные GPIO с твоей платы.
+  rs485_tx_pin: "GPIO17"
+  rs485_rx_pin: "GPIO5"
+  rs485_de_pin: "GPIO4"     # DE+/RE- объединены в одну линию
+
+  # ---------- РЕЛЕ (4 шт) ----------
+  # TODO: заполнить реальные GPIO реле твоей платы.
+  # Свободные выходные пины с учётом занятых Ethernet RMII.
+  relay1_pin: "GPIO2"       # R1: KV1 — контактор вентилятора притока
+  relay2_pin: "GPIO12"      # R2: KV2 — контактор вентилятора вытяжки
+  relay3_pin: "GPIO14"      # R3: циркуляционный насос калорифера
+  relay4_pin: "GPIO15"      # R4: привод воздушной заслонки (с возвратной пружиной)
+  # Открытым остаётся вопрос компрессора охладителя (K1) и сигнала «работа/авария» (ST):
+  # свободных реле нет — решим позже (доп. модуль / WB-реле по Modbus / один из свободных GPIO).
+
+  # ---------- ДИСКРЕТНЫЕ ВХОДЫ (оптоизолированные) ----------
+  # TODO: заполнить реальные GPIO DI твоей платы.
+  # 34/35/36/39 — input-only пины ESP32, идеальны для оптовходов.
+  di_filter_supply_pin: "GPIO35"   # РПД фильтра приток
+  di_filter_exhaust_pin: "GPIO36"  # РПД фильтра вытяжка
+  di_cooler_pin: "GPIO39"          # РПД охладителя (дискретный вход от блока охладителя)
+  di_fire_pin: "GPIO13"            # Пожарная сигнализация (FA)
+
+  # ---------- АНАЛОГОВЫЕ ВХОДЫ (NTC) ----------
+  # TODO: заполнить реальные ADC-пины. Используем ADC1 (GPIO32..39) —
+  # этот блок гарантированно работает параллельно с сетью.
+  ntc_supply_pin: "GPIO32"         # Датчик температуры приточного воздуха
+  ntc_recup_pin: "GPIO33"          # Датчик температуры за рекуператором
+  ntc_water_pin: "GPIO34"          # Датчик температуры обратной воды
+  # TODO: уточнить тип NTC (обычно 10 kΩ B=3950) и номинал верхнего резистора делителя.
+  ntc_series_resistor: "10000"     # Ом (верхнее плечо делителя, подтяжка к 3.3 В)
+  ntc_reference_resistance: "10000"
+  ntc_reference_temperature: "25"
+  ntc_b_constant: "3950"
+
+  # ---------- MODBUS: WB-mAO4 ----------
+  mao4_address: "1"                # Slave ID модуля
+  mao4_update_interval: "1s"
+
+  # ---------- Уставки / защиты по умолчанию (меняются из HA через number) ----------
+  # Приточный воздух
+  default_supply_setpoint: "20.0"  # °C — уставка по умолчанию
+  min_supply_setpoint: "10.0"
+  max_supply_setpoint: "30.0"
+  # Защита от замораживания водяного калорифера
+  frost_water_warn: "20.0"         # °C — включаем насос и открываем клапан
+  frost_water_alarm: "10.0"        # °C — аварийный стоп установки
+  # Минимальная скорость открытия клапана при прогреве
+  preheat_valve_percent: "100"     # % на старте (прогрев ТО)
+  preheat_duration: "60s"          # длительность прогрева при запуске зимой
+  # Задержка пуска вентиляторов после открытия заслонки
+  damper_open_delay: "30s"
+
+# =============================================================================
+# ESPHome core
+# =============================================================================
+esphome:
+  name: ${device_name}
+  friendly_name: ${device_friendly}
+  # Защитный «стоп» при загрузке: реле выключены, аналоговые выходы — 0 В.
+  on_boot:
+    priority: 250
+    then:
+      - switch.turn_off: relay_supply_fan
+      - switch.turn_off: relay_exhaust_fan
+      - switch.turn_off: relay_pump
+      - switch.turn_off: relay_damper
+
+esp32:
+  board: esp-wrover-kit
+  framework:
+    type: arduino
+
+# =============================================================================
+# Сеть / интеграции
+# =============================================================================
+ethernet:
+  type: LAN8720
+  mdc_pin: ${eth_mdc_pin}
+  mdio_pin: ${eth_mdio_pin}
+  clk:
+    mode: CLK_EXT_IN
+    pin: ${eth_clk_pin}
+  phy_addr: ${eth_phy_addr}
+  power_pin: ${eth_power_pin}
+
+logger:
+  level: INFO
+
+api:
+  # Ключ вынести в secrets.yaml
+  encryption:
+    key: !secret api_encryption_key
+
+ota:
+  - platform: esphome
+    password: !secret ota_password
+
+web_server:
+  port: 80
+
+time:
+  - platform: homeassistant
+    id: ha_time
+
+# =============================================================================
+# UART + Modbus (WB-mAO4)
+# =============================================================================
+uart:
+  id: uart_rs485
+  tx_pin: ${rs485_tx_pin}
+  rx_pin: ${rs485_rx_pin}
+  baud_rate: 9600
+  stop_bits: 2
+  parity: NONE
+
+modbus:
+  id: modbus_rs485
+  uart_id: uart_rs485
+  flow_control_pin: ${rs485_de_pin}
+  send_wait_time: 200ms
+
+modbus_controller:
+  - id: mao4
+    address: ${mao4_address}
+    modbus_id: modbus_rs485
+    setup_priority: -10
+    update_interval: ${mao4_update_interval}
+
+# =============================================================================
+# РЕЛЕ (внутренние switch — управляются логикой, в HA не публикуем)
+# =============================================================================
+switch:
+  - platform: gpio
+    id: relay_supply_fan
+    name: "Контактор притока"
+    pin: ${relay1_pin}
+    restore_mode: ALWAYS_OFF
+    internal: true
+
+  - platform: gpio
+    id: relay_exhaust_fan
+    name: "Контактор вытяжки"
+    pin: ${relay2_pin}
+    restore_mode: ALWAYS_OFF
+    internal: true
+
+  - platform: gpio
+    id: relay_pump
+    name: "Насос калорифера"
+    pin: ${relay3_pin}
+    restore_mode: ALWAYS_OFF
+    internal: true
+
+  # Привод заслонки с возвратной пружиной: ON = «открыть» (удержание 220 В),
+  # OFF = «закрыть» (пружина сама возвращает).
+  - platform: gpio
+    id: relay_damper
+    name: "Заслонка наружного воздуха"
+    pin: ${relay4_pin}
+    restore_mode: ALWAYS_OFF
+    internal: true
+
+  # ---- Главный выключатель установки (виден в HA) ----
+  - platform: template
+    id: unit_enable
+    name: "Вентустановка"
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_OFF
+    turn_on_action:
+      - script.execute: unit_start
+    turn_off_action:
+      - script.execute: unit_stop
+
+# =============================================================================
+# ДИСКРЕТНЫЕ ВХОДЫ (оптоизолированные, «сработан» = LOW)
+# =============================================================================
+binary_sensor:
+  - platform: gpio
+    id: bi_filter_supply
+    name: "DI1 РПД фильтра притока"
+    pin:
+      number: ${di_filter_supply_pin}
+      mode:
+        input: true
+      inverted: true
+    filters:
+      - delayed_on_off: 500ms
+    device_class: problem
+
+  - platform: gpio
+    id: bi_filter_exhaust
+    name: "DI2 РПД фильтра вытяжки"
+    pin:
+      number: ${di_filter_exhaust_pin}
+      mode:
+        input: true
+      inverted: true
+    filters:
+      - delayed_on_off: 500ms
+    device_class: problem
+
+  - platform: gpio
+    id: bi_cooler
+    name: "DI3 Сигнал охладителя"
+    pin:
+      number: ${di_cooler_pin}
+      mode:
+        input: true
+      inverted: true
+    filters:
+      - delayed_on_off: 200ms
+
+  - platform: gpio
+    id: bi_fire
+    name: "DI4 Пожарная сигнализация"
+    pin:
+      number: ${di_fire_pin}
+      mode:
+        input: true
+      inverted: true
+    device_class: safety
+    on_press:
+      then:
+        - logger.log: "FIRE ALARM — аварийный останов"
+        - script.execute: unit_stop_emergency
+
+# =============================================================================
+# АНАЛОГОВЫЕ ВХОДЫ (NTC через делитель на ADC1 ESP32)
+# =============================================================================
+sensor:
+  # ---- Приточный воздух ----
+  - platform: adc
+    pin: ${ntc_supply_pin}
+    id: adc_supply
+    attenuation: 12db
+    update_interval: 1s
+    internal: true
+    filters:
+      - sliding_window_moving_average: { window_size: 8, send_every: 4 }
+
+  - platform: resistance
+    id: r_supply
+    sensor: adc_supply
+    configuration: DOWNSTREAM
+    resistor: ${ntc_series_resistor}Ω
+    reference_voltage: 3.3V
+    internal: true
+
+  - platform: ntc
+    id: t_supply
+    name: "Температура притока"
+    sensor: r_supply
+    calibration:
+      b_constant: ${ntc_b_constant}
+      reference_resistance: ${ntc_reference_resistance}Ω
+      reference_temperature: ${ntc_reference_temperature}°C
+    unit_of_measurement: "°C"
+    accuracy_decimals: 1
+    device_class: temperature
+
+  # ---- За рекуператором ----
+  - platform: adc
+    pin: ${ntc_recup_pin}
+    id: adc_recup
+    attenuation: 12db
+    update_interval: 1s
+    internal: true
+    filters:
+      - sliding_window_moving_average: { window_size: 8, send_every: 4 }
+
+  - platform: resistance
+    id: r_recup
+    sensor: adc_recup
+    configuration: DOWNSTREAM
+    resistor: ${ntc_series_resistor}Ω
+    reference_voltage: 3.3V
+    internal: true
+
+  - platform: ntc
+    id: t_recup
+    name: "Температура за рекуператором"
+    sensor: r_recup
+    calibration:
+      b_constant: ${ntc_b_constant}
+      reference_resistance: ${ntc_reference_resistance}Ω
+      reference_temperature: ${ntc_reference_temperature}°C
+    unit_of_measurement: "°C"
+    accuracy_decimals: 1
+    device_class: temperature
+
+  # ---- Обратная вода ----
+  - platform: adc
+    pin: ${ntc_water_pin}
+    id: adc_water
+    attenuation: 12db
+    update_interval: 1s
+    internal: true
+    filters:
+      - sliding_window_moving_average: { window_size: 8, send_every: 4 }
+
+  - platform: resistance
+    id: r_water
+    sensor: adc_water
+    configuration: DOWNSTREAM
+    resistor: ${ntc_series_resistor}Ω
+    reference_voltage: 3.3V
+    internal: true
+
+  - platform: ntc
+    id: t_water
+    name: "Температура обратной воды"
+    sensor: r_water
+    calibration:
+      b_constant: ${ntc_b_constant}
+      reference_resistance: ${ntc_reference_resistance}Ω
+      reference_temperature: ${ntc_reference_temperature}°C
+    unit_of_measurement: "°C"
+    accuracy_decimals: 1
+    device_class: temperature
+
+  # ---- Выход ПИД (для наблюдения в HA) ----
+  - platform: template
+    id: pid_output
+    name: "ПИД выход (нагрев)"
+    unit_of_measurement: "%"
+    accuracy_decimals: 0
+    update_interval: 2s
+    lambda: |-
+      return id(valve_percent);
+
+# =============================================================================
+# MODBUS: WB-mAO4 — управление 0–10 В каналами
+# =============================================================================
+# Внутреннее представление уставок для WB-mAO4 — 0..10000 (mV).
+# Каналы по ТЗ:
+#   AO1 — вентилятор притока
+#   AO2 — вентилятор вытяжки
+#   AO3 — трёхходовой клапан водяного калорифера
+#   AO4 — ПЧ рекуператора
+# Регистры: "Channel N output value (mV)" — holding registers 0x0000..0x0003.
+number:
+  - platform: modbus_controller
+    modbus_controller_id: mao4
+    id: ao1_supply_fan_mv
+    name: "AO1 приток (mV)"
+    address: 0x0000
+    value_type: U_WORD
+    min_value: 0
+    max_value: 10000
+    step: 10
+    internal: true
+
+  - platform: modbus_controller
+    modbus_controller_id: mao4
+    id: ao2_exhaust_fan_mv
+    name: "AO2 вытяжка (mV)"
+    address: 0x0001
+    value_type: U_WORD
+    min_value: 0
+    max_value: 10000
+    step: 10
+    internal: true
+
+  - platform: modbus_controller
+    modbus_controller_id: mao4
+    id: ao3_valve_mv
+    name: "AO3 клапан (mV)"
+    address: 0x0002
+    value_type: U_WORD
+    min_value: 0
+    max_value: 10000
+    step: 10
+    internal: true
+
+  - platform: modbus_controller
+    modbus_controller_id: mao4
+    id: ao4_recup_mv
+    name: "AO4 ПЧ рекуп (mV)"
+    address: 0x0003
+    value_type: U_WORD
+    min_value: 0
+    max_value: 10000
+    step: 10
+    internal: true
+
+  # ---------- Уставки из Home Assistant ----------
+  - platform: template
+    id: set_supply_temp
+    name: "Уставка температуры притока"
+    optimistic: true
+    min_value: ${min_supply_setpoint}
+    max_value: ${max_supply_setpoint}
+    step: 0.5
+    initial_value: ${default_supply_setpoint}
+    unit_of_measurement: "°C"
+    restore_value: true
+    mode: box
+
+  - platform: template
+    id: set_supply_fan_speed
+    name: "Скорость: приток"
+    optimistic: true
+    min_value: 0
+    max_value: 100
+    step: 1
+    initial_value: 50
+    unit_of_measurement: "%"
+    restore_value: true
+    mode: slider
+
+  - platform: template
+    id: set_exhaust_fan_speed
+    name: "Скорость: вытяжка"
+    optimistic: true
+    min_value: 0
+    max_value: 100
+    step: 1
+    initial_value: 50
+    unit_of_measurement: "%"
+    restore_value: true
+    mode: slider
+
+  - platform: template
+    id: set_recup_speed
+    name: "Скорость: ротор рекуператора"
+    optimistic: true
+    min_value: 0
+    max_value: 100
+    step: 1
+    initial_value: 80
+    unit_of_measurement: "%"
+    restore_value: true
+    mode: slider
+
+  # ---------- Коэффициенты ПИД (чтобы крутить из HA без перепрошивки) ----------
+  - platform: template
+    id: pid_kp
+    name: "ПИД Kp"
+    optimistic: true
+    min_value: 0
+    max_value: 50
+    step: 0.1
+    initial_value: 8.0
+    restore_value: true
+    mode: box
+
+  - platform: template
+    id: pid_ki
+    name: "ПИД Ki"
+    optimistic: true
+    min_value: 0
+    max_value: 5
+    step: 0.01
+    initial_value: 0.15
+    restore_value: true
+    mode: box
+
+  - platform: template
+    id: pid_kd
+    name: "ПИД Kd"
+    optimistic: true
+    min_value: 0
+    max_value: 50
+    step: 0.1
+    initial_value: 2.0
+    restore_value: true
+    mode: box
+
+# =============================================================================
+# Текущее состояние (автомат для мониторинга из HA)
+# =============================================================================
+text_sensor:
+  - platform: template
+    id: unit_state
+    name: "Состояние установки"
+    update_interval: never
+    lambda: |-
+      return {""};
+
+# =============================================================================
+# Глобальные переменные
+# =============================================================================
+globals:
+  - id: valve_percent          # текущий % открытия клапана (0..100)
+    type: float
+    restore_value: false
+    initial_value: "0.0"
+
+  - id: pid_integral
+    type: float
+    restore_value: false
+    initial_value: "0.0"
+
+  - id: pid_last_error
+    type: float
+    restore_value: false
+    initial_value: "0.0"
+
+  - id: frost_alarm
+    type: bool
+    restore_value: false
+    initial_value: "false"
+
+# =============================================================================
+# СЦЕНАРИИ (пуск, стоп, авария, ПИД-цикл)
+# =============================================================================
+script:
+  # ---- Пуск установки ----
+  - id: unit_start
+    mode: restart
+    then:
+      - if:
+          condition:
+            lambda: 'return id(frost_alarm);'
+          then:
+            - logger.log: "Старт заблокирован: активна заморозочная авария"
+            - switch.turn_off: unit_enable
+            - script.stop: unit_start
+      - if:
+          condition:
+            binary_sensor.is_on: bi_fire
+          then:
+            - logger.log: "Старт заблокирован: пожарная сигнализация"
+            - switch.turn_off: unit_enable
+            - script.stop: unit_start
+      # 1) Открываем заслонку
+      - switch.turn_on: relay_damper
+      # 2) Включаем насос калорифера (прогрев)
+      - switch.turn_on: relay_pump
+      # 3) Прогрев: открываем клапан на preheat_valve_percent на preheat_duration
+      - lambda: 'id(valve_percent) = ${preheat_valve_percent};'
+      - script.execute: apply_valve
+      - delay: ${preheat_duration}
+      # 4) После прогрева даём ещё немного времени, чтобы заслонка открылась
+      - delay: ${damper_open_delay}
+      # 5) Включаем контакторы и задаём скорости вентиляторам
+      - switch.turn_on: relay_supply_fan
+      - switch.turn_on: relay_exhaust_fan
+      - script.execute: apply_fans
+      - script.execute: apply_recup
+      # 6) Запускаем ПИД
+      - script.execute: pid_loop
+
+  # ---- Нормальный стоп ----
+  - id: unit_stop
+    mode: restart
+    then:
+      - script.stop: pid_loop
+      - switch.turn_off: relay_supply_fan
+      - switch.turn_off: relay_exhaust_fan
+      # Обнуляем аналоговые выходы
+      - lambda: |-
+          auto set_mv = [](number::Number *n, int mv) {
+            auto call = n->make_call();
+            call.set_value((float) mv);
+            call.perform();
+          };
+          set_mv(id(ao1_supply_fan_mv), 0);
+          set_mv(id(ao2_exhaust_fan_mv), 0);
+          set_mv(id(ao4_recup_mv), 0);
+      # Даём выбег вентиляторов, потом закрываем клапан и отключаем насос
+      - delay: 30s
+      - lambda: 'id(valve_percent) = 0;'
+      - script.execute: apply_valve
+      - switch.turn_off: relay_pump
+      # Закрываем заслонку (снимаем питание — пружина)
+      - switch.turn_off: relay_damper
+
+  # ---- Аварийный стоп (пожар / замораживание) ----
+  - id: unit_stop_emergency
+    mode: restart
+    then:
+      - script.stop: pid_loop
+      - switch.turn_off: relay_supply_fan
+      - switch.turn_off: relay_exhaust_fan
+      - switch.turn_off: relay_damper
+      - lambda: |-
+          auto set_mv = [](number::Number *n, int mv) {
+            auto call = n->make_call();
+            call.set_value((float) mv);
+            call.perform();
+          };
+          set_mv(id(ao1_supply_fan_mv), 0);
+          set_mv(id(ao2_exhaust_fan_mv), 0);
+          set_mv(id(ao4_recup_mv), 0);
+          // Клапан оставляем открытым — греем ТО, чтобы не разморозить
+          set_mv(id(ao3_valve_mv), 10000);
+          id(valve_percent) = 100.0f;
+      - switch.turn_on: relay_pump
+      - switch.turn_off: unit_enable
+
+  # ---- Применить % клапана к AO3 ----
+  - id: apply_valve
+    mode: restart
+    then:
+      - lambda: |-
+          float p = id(valve_percent);
+          if (p < 0) p = 0; if (p > 100) p = 100;
+          auto call = id(ao3_valve_mv).make_call();
+          call.set_value(p * 100.0f);  // 0..10000 mV
+          call.perform();
+
+  # ---- Применить скорости вентиляторов к AO1/AO2 ----
+  - id: apply_fans
+    mode: restart
+    then:
+      - lambda: |-
+          float s = id(set_supply_fan_speed).state;
+          float e = id(set_exhaust_fan_speed).state;
+          auto c1 = id(ao1_supply_fan_mv).make_call();
+          c1.set_value(s * 100.0f);
+          c1.perform();
+          auto c2 = id(ao2_exhaust_fan_mv).make_call();
+          c2.set_value(e * 100.0f);
+          c2.perform();
+
+  # ---- Применить скорость ротора рекуператора к AO4 ----
+  - id: apply_recup
+    mode: restart
+    then:
+      - lambda: |-
+          float r = id(set_recup_speed).state;
+          auto c = id(ao4_recup_mv).make_call();
+          c.set_value(r * 100.0f);
+          c.perform();
+
+  # ---- ПИД-цикл (нагрев: t_supply стремится к set_supply_temp) ----
+  - id: pid_loop
+    mode: restart
+    then:
+      - while:
+          condition:
+            switch.is_on: unit_enable
+          then:
+            - lambda: |-
+                const float dt = 2.0f;
+                float sp = id(set_supply_temp).state;
+                float pv = id(t_supply).state;
+                if (isnan(pv)) return;
+
+                float kp = id(pid_kp).state;
+                float ki = id(pid_ki).state;
+                float kd = id(pid_kd).state;
+
+                float err = sp - pv;
+                // Anti-windup: интегрируем только если выход не в насыщении
+                float out_unclamped = kp * err
+                                    + ki * (id(pid_integral) + err * dt)
+                                    + kd * ((err - id(pid_last_error)) / dt);
+                if (out_unclamped > 0.0f && out_unclamped < 100.0f) {
+                  id(pid_integral) += err * dt;
+                }
+                id(pid_last_error) = err;
+
+                float out = kp * err + ki * id(pid_integral)
+                          + kd * ((err - id(pid_last_error)) / dt);
+                if (out < 0) out = 0; if (out > 100) out = 100;
+                id(valve_percent) = out;
+            - script.execute: apply_valve
+            # Обновляем скорости (вдруг ползунки подвинули в HA)
+            - script.execute: apply_fans
+            - script.execute: apply_recup
+            # ---- Защиты ----
+            - lambda: |-
+                float tw = id(t_water).state;
+                if (!isnan(tw)) {
+                  if (tw <= ${frost_water_alarm}) {
+                    id(frost_alarm) = true;
+                  } else if (tw >= ${frost_water_warn} + 5.0f) {
+                    id(frost_alarm) = false;
+                  }
+                }
+            - if:
+                condition:
+                  lambda: 'return id(frost_alarm);'
+                then:
+                  - logger.log: "Frost protection: аварийный стоп"
+                  - script.execute: unit_stop_emergency
+            - delay: 2s
